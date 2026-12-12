@@ -24,7 +24,7 @@ internal static class RenderProbe
         PropertyNameCaseInsensitive = true
     };
 
-    private const string CapsuleText = "⚡ 113 tok/s   ·   7.7M tok   ·   Cache 97%";
+    private static readonly string CapsuleText = OverlayPresentationBuilder.BuildCapsuleVariants(BuildSnapshot())[0].Text;
 
     public static int Run(string outputDirectory)
     {
@@ -225,7 +225,7 @@ internal static class RenderProbe
             DisplayField.Total,
             DisplayFieldRules.PrimaryStripMask) with
         {
-            CapsuleText = "Cache 97%   ·   7.7M tok"
+            Variants = [new StripVariant(new StripMetric("", "4.4M tok"))]
         };
         form.SetPresentation(presentation);
         var layout = CalculateLayout(form, 144, new IntRect(0, 0, 2560, 1400));
@@ -537,12 +537,14 @@ internal static class RenderProbe
     private static TokenSnapshot BuildSnapshot() => new(
         ThreadId: "01a0f62b-580a-7173-9131-174ca788f0ea",
         LogPath: string.Empty,
-        TotalTokens: 7_703_000,
-        InputTokens: 7_662_000,
-        CachedInputTokens: 7_432_140,
-        OutputTokens: 41_000,
+        TotalTokens: 4_400_000,
+        InputTokens: 4_300_000,
+        CachedInputTokens: 4_222_600,
+        OutputTokens: 100_000,
+        FiveHourRemaining: 68,
+        WeeklyRemaining: 76,
         ReasoningOutputTokens: 12_000,
-        ContextUsedTokens: 118_000,
+        ContextUsedTokens: 60_000,
         ContextWindowTokens: 200_000,
         UpdatedAtUtc: new DateTime(2026, 10, 1, 15, 30, 0, DateTimeKind.Utc),
         Streaming: true,

@@ -14,10 +14,10 @@ internal enum ComposerReferenceSource
     /// <summary>The model selector: its left edge stands in for the Context indicator's.</summary>
     UiaModel = 2,
 
-    /// <summary>The composer card: the toolbar row is derived from its bottom-right corner.</summary>
+    /// <summary>The composer is visible, but no toolbar reference has been measured yet.</summary>
     UiaComposer = 3,
 
-    /// <summary>Nothing but the Codex window rectangle: fixed DIP offsets from its bottom-right.</summary>
+    /// <summary>Only the Codex window is known. Wait for a toolbar measurement.</summary>
     Window = 4
 }
 
@@ -150,7 +150,7 @@ internal sealed class ComposerDockTracker : IDisposable
     private volatile int _pollIntervalMs = (int)PollInterval.TotalMilliseconds;
 
     /// <summary>
-    /// Whether the cheap re-read path is currently usable, i.e. the loop is holding a Context element it
+    /// Whether the cheap re-read path is currently usable, i.e. the loop is holding a Context or model element it
     /// can re-read with one cross-process call.
     ///
     /// <para>This is deliberately a <b>live</b> flag rather than a reading of the last published snapshot:
@@ -341,11 +341,10 @@ internal sealed class ComposerDockTracker : IDisposable
 
                 // Fast path: re-read the held element only. One cross-process call instead of a walk.
                 var fastRect = default(IntRect);
-                var hadContextReference = _latest.Source == ComposerReferenceSource.UiaContext;
-                var lostReference = false;
-                if (reference is not null)
+                var anchor = reference ?? model;
+                if (anchor is not null)
                 {
-                    if (TryReadRect(reference, out fastRect))
+                    if (TryReadRect(anchor, out fastRect))
                     {
                         Interlocked.Increment(ref _fastReadCount);
                         Interlocked.Exchange(ref _lastReadTicks, Environment.TickCount64);
@@ -353,7 +352,8 @@ internal sealed class ComposerDockTracker : IDisposable
                     else
                     {
                         reference = null;
-                        lostReference = true;
+                        model = null;
+                        walksRemaining = 2;
                     }
                 }
 
@@ -378,7 +378,7 @@ internal sealed class ComposerDockTracker : IDisposable
                     walksRemaining = 2;
                 }
 
-                if (walksRemaining > 0 || lostReference || (hadContextReference && reference is null) || composer is null)
+                if (walksRemaining > 0 || anchor is null || composer is null)
                 {
                     var walkStarted = Environment.TickCount64;
                     var snapshot = Walk(hwnd, ref composer, ref reference, ref model);
@@ -386,7 +386,7 @@ internal sealed class ComposerDockTracker : IDisposable
                     Interlocked.Exchange(ref _lastWalkMilliseconds, Environment.TickCount64 - walkStarted);
                     Interlocked.Exchange(ref _lastReadTicks, Environment.TickCount64);
                     lastWalkAt = DateTime.UtcNow;
-                    walksRemaining--;
+                    walksRemaining = Math.Max(0, walksRemaining - 1);
                     lastReferenceRect = snapshot.ReferenceRect;
                     Publish(snapshot);
                 }
@@ -395,8 +395,9 @@ internal sealed class ComposerDockTracker : IDisposable
                     lastReferenceRect = fastRect;
                     Publish(_latest with
                     {
-                        Source = ComposerReferenceSource.UiaContext,
+                        // When the model is the anchor, it also defines the row centre.
                         ReferenceRect = fastRect,
+                        RowRect = reference is null ? fastRect : _latest.RowRect,
                         WindowHandle = hwnd.ToInt64(),
                         Failure = null
                     });
@@ -404,7 +405,7 @@ internal sealed class ComposerDockTracker : IDisposable
 
                 // The live answer to "can the next iteration be a cheap re-read". Recomputed every pass
                 // from the element the loop is actually holding.
-                _hasCheapPath = reference is not null;
+                _hasCheapPath = reference is not null || model is not null;
             }
             catch (ElementNotAvailableException)
             {
@@ -594,9 +595,14 @@ internal sealed class ComposerDockTracker : IDisposable
                 continue;
             }
 
-            if (!contextRect.IsEmpty && buttonRect.Left < contextRect.Left)
+            // Without a Context image, the permission menu also qualifies as expandable.
+            // Restrict model candidates to the right side of the composer in that layout.
+            var minimumLeft = contextRect.IsEmpty
+                ? composerRect.Left + composerRect.Width / 2
+                : contextRect.Left;
+            if (buttonRect.Left < minimumLeft)
             {
-                continue;   // the permission button, which also expands
+                continue;
             }
 
             if (!modelFound || buttonRect.Left < modelRect.Left)
@@ -625,7 +631,8 @@ internal sealed class ComposerDockTracker : IDisposable
 
         foreach (var candidate in children)
         {
-            if (contextIndex >= 0 && candidate.Index >= contextIndex)
+            if (contextIndex >= 0 ? candidate.Index >= contextIndex
+                : !modelRect.IsEmpty && candidate.Rect.Right > modelRect.Left)
             {
                 continue;
             }
@@ -674,8 +681,7 @@ internal sealed class ComposerDockTracker : IDisposable
         }
         else if (!modelRect.IsEmpty)
         {
-            // Level 2: the model selector's left edge, minus the measured distance from the Context
-            // indicator's left edge to it. The layout adds that reservation back.
+            // The model is the first control on the right when the Context icon is absent.
             source = ComposerReferenceSource.UiaModel;
             referenceRect = modelRect;
         }

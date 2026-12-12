@@ -275,7 +275,9 @@ internal sealed record TokenSnapshot(
     long MergedModelElapsedMs = 0,
     IReadOnlyList<string>? ModelIntervals = null,
     string Carrier = "none",
-    int DedupIgnored = 0)
+    int DedupIgnored = 0,
+    double? FiveHourRemaining = null,
+    double? WeeklyRemaining = null)
 {
     public double? CacheHitPercent => MetricFormat.CacheHitPercent(InputTokens, CachedInputTokens);
 
@@ -858,7 +860,7 @@ internal sealed class TokenLogMonitor : IDisposable
         var path = _readerPath ?? FindRolloutPath(_selectedThreadId);
         if (path is null)
         {
-            // Brand-new empty conversation: no rollout file yet. Show "-- tok/s", "-- tok", "Cache --"
+            // A new conversation may have no rollout yet. Show placeholders
             // and pick it up as soon as the file appears.
             return;
         }
@@ -1123,6 +1125,9 @@ internal sealed class TokenLogMonitor : IDisposable
             _codexInfoResolved = _codexInfo.ProcessId != 0;
         }
 
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var fiveHourRemaining = state?.FiveHourLimit?.RemainingAt(now);
+        var weeklyRemaining = state?.WeeklyLimit?.RemainingAt(now);
         var signature = string.Join(
             '\u001f',
             threadId,
@@ -1148,6 +1153,10 @@ internal sealed class TokenLogMonitor : IDisposable
             tracker?.StateDescription ?? "idle",
             tracker?.MergedModelElapsedMs.ToString(CultureInfo.InvariantCulture) ?? "0",
             state?.Carrier ?? "none",
+            fiveHourRemaining?.ToString(CultureInfo.InvariantCulture),
+            weeklyRemaining?.ToString(CultureInfo.InvariantCulture),
+            state?.ContextUsedTokens.ToString(CultureInfo.InvariantCulture),
+            state?.ContextWindowTokens.ToString(CultureInfo.InvariantCulture),
             dedupIgnored.ToString(CultureInfo.InvariantCulture));
 
         if (signature == _cachedSignature && _lastSnapshot is not null)
@@ -1188,7 +1197,9 @@ internal sealed class TokenLogMonitor : IDisposable
             tracker?.MergedModelElapsedMs ?? 0,
             intervals,
             state?.Carrier ?? "none",
-            dedupIgnored);
+            dedupIgnored,
+            fiveHourRemaining,
+            weeklyRemaining);
         return _lastSnapshot;
     }
 

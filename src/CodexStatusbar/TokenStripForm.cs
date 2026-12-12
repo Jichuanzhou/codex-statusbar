@@ -38,8 +38,7 @@ internal readonly record struct OverlayRenderMetrics(
     int StrokeWidth,
     int TextShadowOffset,
     int EditOutlineInset,
-    double CapsuleTextFontPoints,
-    double CapsuleIconFontPoints)
+    double CapsuleTextFontPoints)
 {
     public static OverlayRenderMetrics Create(uint dpi, int scalePercent)
     {
@@ -82,10 +81,7 @@ internal readonly record struct OverlayRenderMetrics(
             // composer labels use: its `--text-sm` is overridden to 13px for
             // `[data-codex-window-type=electron]`, and the four full-width CJK glyphs of the
             // permission label measure 78 device px at 150% -- 19.5 px per glyph, i.e. a 13 DIP em.
-            // The lightning glyph is drawn smaller (see CapsuleIconFontPoints) because U+26A1 comes
-            // from a fallback family whose ideograph-like proportions run taller than the digits.
-            ScaleFont(9.75),
-            ScaleFont(8.5));
+            ScaleFont(9.75));
     }
 }
 
@@ -242,10 +238,8 @@ internal sealed class TokenStripForm : Form
 
     internal int CapsuleVariantIndex => _capsuleVariantIndex;
 
-    internal string CurrentCapsuleVariantText =>
-        _presentation.Variants.Count == 0
-            ? string.Empty
-            : _presentation.Variants[Math.Clamp(_capsuleVariantIndex, 0, _presentation.Variants.Count - 1)];
+    private StripVariant CurrentVariant =>
+        _presentation.Variants[Math.Clamp(_capsuleVariantIndex, 0, _presentation.Variants.Count - 1)];
 
     /// <summary>
     /// The width of every strip variant, in DIP <b>at 100% overlay scale</b>, measured with the same
@@ -289,10 +283,10 @@ internal sealed class TokenStripForm : Form
         using var graphics = Graphics.FromImage(bitmap);
         ConfigureSurfaceGraphics(graphics);
         using var font = CreateStripFont((float)metrics.CapsuleTextFontPoints);
-        using var iconFont = CreateStripFont((float)metrics.CapsuleIconFontPoints);
+        using var emphasis = CreateEmphasisFont(font);
         for (var index = 0; index < variants.Count; index++)
         {
-            var deviceWidth = MeasureStripLine(graphics, variants[index], font, iconFont);
+            var deviceWidth = LayoutStrip(graphics, variants[index], font, emphasis);
             widths[index] = deviceWidth * 96d / dpi;
         }
 
@@ -1059,9 +1053,7 @@ internal sealed class TokenStripForm : Form
             graphics,
             labelFont,
             stripFont,
-            compactValueFont,
             backgroundBrush,
-            dividerPen,
             metrics,
             decorations);
         if (!CurrentLayout.PanelBounds.IsEmpty)
@@ -1087,9 +1079,7 @@ internal sealed class TokenStripForm : Form
         Graphics graphics,
         Font labelFont,
         Font stripFont,
-        Font valueFont,
         Brush backgroundBrush,
-        Pen dividerPen,
         OverlayRenderMetrics metrics,
         OverlayRenderDecorationState decorations)
     {
@@ -1148,79 +1138,17 @@ internal sealed class TokenStripForm : Form
             return;
         }
 
-        // The collapsed strip is one pre-composed line:
-        //     ⚡ 243 tok/s · 5.7M tok · Cache 98%
-        // All three primary metrics are visible without any click. It is drawn as a single string at
-        // the composer's own type size (Segoe UI Regular, 13 DIP) so it reads as a native toolbar
-        // label rather than as a HUD.
-        //
-        // It is drawn into the *whole* window, not into the padding-inset content rectangle the metric
-        // layouts use: the window was sized from this exact string's measured advance plus
-        // OverlayLayoutCalculator.CapsulePaddingXDip on each side, so the full rectangle is by
-        // construction wider than the text. Insetting it further clipped the last characters — the
-        // strip rendered "Cache 9…" on screen while the surface itself was correct.
-        var capsuleText = CurrentCapsuleVariantText;
-        if (!string.IsNullOrWhiteSpace(capsuleText))
+        using var emphasis = CreateEmphasisFont(stripFont);
+        var variant = CurrentVariant;
+        if (LayoutStrip(graphics, variant, stripFont, emphasis) > bounds.Width)
         {
-            var iconFontPoints = metrics.CapsuleIconFontPoints;
-            using var iconFont = CreateStripFont((float)iconFontPoints);
-            DrawStripLine(
-                graphics,
-                capsuleText,
-                stripFont,
-                iconFont,
-                bounds,
-                _palette.Value,
-                shadow,
-                metrics);
-            DrawEditHandle(graphics, editPen, metrics, decorations);
-            return;
+            // Manual positioning and legacy anchors can provide a fixed-width surface.
+            variant = _presentation.Variants.FirstOrDefault(candidate =>
+                LayoutStrip(graphics, candidate, stripFont, emphasis) <= bounds.Width)
+                ?? _presentation.Variants[^1];
         }
-
-        if (layout.CollapsedDisplay == CollapsedDisplayMode.PrimaryOnly)
-        {
-            DrawCompactMetric(
-                graphics,
-                _presentation.Primary,
-                content,
-                labelFont,
-                valueFont,
-                metrics,
-                shadow);
-            DrawEditHandle(graphics, editPen, metrics, decorations);
-            return;
-        }
-
-        var gap = metrics.MetricGap;
-        var dividerX = content.Left + (content.Width / 2);
-        var dividerHeight = Math.Min(metrics.DividerHeight, content.Height);
-        var dividerTop = content.Top + ((content.Height - dividerHeight) / 2);
-        DrawDivider(graphics, dividerPen, dividerX, dividerTop, dividerHeight, shadow);
-
-        var primaryBounds = Rectangle.FromLTRB(content.Left, content.Top, dividerX - gap, content.Bottom);
-        var secondaryBounds = Rectangle.FromLTRB(dividerX + gap, content.Top, content.Right, content.Bottom);
-        DrawCompactMetric(
-            graphics, _presentation.Primary, primaryBounds, labelFont, valueFont, metrics, shadow);
-        DrawCompactMetric(
-            graphics, _presentation.Secondary, secondaryBounds, labelFont, valueFont, metrics, shadow);
+        LayoutStrip(graphics, variant, stripFont, emphasis, bounds, shadow);
         DrawEditHandle(graphics, editPen, metrics, decorations);
-    }
-
-    private void DrawDivider(
-        Graphics graphics,
-        Pen pen,
-        int x,
-        int top,
-        int height,
-        bool shadow)
-    {
-        if (shadow)
-        {
-            using var shadowPen = new Pen(_palette.TextShadow, pen.Width);
-            graphics.DrawLine(shadowPen, x, top + 1, x, top + height + 1);
-        }
-
-        graphics.DrawLine(pen, x, top, x, top + height);
     }
 
     private void DrawEditHandle(
@@ -1342,37 +1270,6 @@ internal sealed class TokenStripForm : Form
         }
     }
 
-    private void DrawCompactMetric(
-        Graphics graphics,
-        OverlayMetric metric,
-        Rectangle bounds,
-        Font labelFont,
-        Font valueFont,
-        OverlayRenderMetrics metrics,
-        bool shadow)
-    {
-        if (bounds.Width <= 0 || bounds.Height <= 0)
-        {
-            return;
-        }
-
-        var labelWidth = MeasureWidth(graphics, metric.CompactLabel, labelFont);
-        var gap = metrics.CompactMetricGap;
-        labelWidth = Math.Min(labelWidth, bounds.Width);
-        var labelBounds = new Rectangle(bounds.Left, bounds.Top, labelWidth, bounds.Height);
-        var valueBounds = Rectangle.FromLTRB(
-            Math.Min(bounds.Right, labelBounds.Right + gap),
-            bounds.Top,
-            bounds.Right,
-            bounds.Bottom);
-        DrawAlignedText(
-            graphics, metric.CompactLabel, labelFont, labelBounds, _palette.Label,
-            TextAlignment.Near, shadow, metrics);
-        DrawAlignedText(
-            graphics, metric.Value, valueFont, valueBounds, ValueColorFor(metric),
-            TextAlignment.Far, shadow, metrics);
-    }
-
     private void DrawHighlightedMetric(
         Graphics graphics,
         OverlayMetric metric,
@@ -1480,126 +1377,86 @@ internal sealed class TokenStripForm : Form
         graphics.DrawString(text, font, brush, bounds, format);
     }
 
-    /// <summary>
-    /// Draws the strip line, giving the leading lightning glyph its own smaller font.
-    ///
-    /// <para>U+26A1 is not in Segoe UI, so GDI+ falls back to a symbol family whose glyph is drawn
-    /// near the full em box — at the text size it stood noticeably taller than the digits beside it.
-    /// Drawing it at a smaller size is the whole fix; the two runs share one baseline so the digits
-    /// do not move. The baseline correction is the arithmetic difference between the two fonts'
-    /// ascent/descent midpoints, because <c>LineAlignment.Center</c> centres whichever line box it
-    /// is given and a smaller box therefore lands its baseline slightly higher.</para>
-    /// </summary>
-    private static void DrawStripLine(
-        Graphics graphics,
-        string text,
-        Font textFont,
-        Font iconFont,
-        Rectangle bounds,
-        Color color,
-        bool shadow,
-        OverlayRenderMetrics metrics)
-    {
-        var (icon, body) = SplitLeadingIcon(text);
-        if (icon.Length == 0)
-        {
-            DrawAlignedText(graphics, text, textFont, bounds, color, TextAlignment.Center, shadow, metrics);
-            return;
-        }
+    private static Font CreateEmphasisFont(Font regular) =>
+        new("Segoe UI Semibold", regular.SizeInPoints, FontStyle.Regular, GraphicsUnit.Point);
 
+    // Use the same advances for fitting and painting. The gauge and separators scale with the type.
+    private float LayoutStrip(Graphics graphics, StripVariant variant, Font regular, Font emphasis,
+        Rectangle? bounds = null, bool shadow = false)
+    {
         using var format = CreateFormat(TextAlignment.Near);
-        var iconAdvance = graphics.MeasureString(icon, iconFont, new SizeF(512f, 512f), format).Width;
-        var spaceAdvance = MeasureSpaceAdvance(graphics, textFont);
-        var bodyAdvance = graphics.MeasureString(body, textFont, new SizeF(8192f, 512f), format).Width;
-        var total = iconAdvance + spaceAdvance + bodyAdvance;
-        var left = bounds.Left + (int)Math.Round((bounds.Width - total) / 2d, MidpointRounding.AwayFromZero);
-
-        var baselineShift = (
-            AscentPixels(textFont, graphics) - AscentPixels(iconFont, graphics)
-            - DescentPixels(textFont, graphics) + DescentPixels(iconFont, graphics)) / 2d;
-
-        var iconWidth = (int)Math.Ceiling(iconAdvance);
-        DrawAlignedText(
-            graphics,
-            icon,
-            iconFont,
-            new Rectangle(
-                left,
-                bounds.Top + (int)Math.Round(baselineShift, MidpointRounding.AwayFromZero),
-                iconWidth,
-                bounds.Height),
-            color,
-            TextAlignment.Near,
-            shadow,
-            metrics);
-
-        var bodyLeft = left + iconWidth + (int)Math.Round(spaceAdvance, MidpointRounding.AwayFromZero);
-        DrawAlignedText(
-            graphics,
-            body,
-            textFont,
-            new Rectangle(bodyLeft, bounds.Top, Math.Max(0, bounds.Right - bodyLeft), bounds.Height),
-            color,
-            TextAlignment.Near,
-            shadow,
-            metrics);
-    }
-
-    /// <summary>The strip's leading glyph, split from the numbers so it can be drawn at its own size.</summary>
-    internal static (string Icon, string Body) SplitLeadingIcon(string text)
-    {
-        if (text.Length > 1 && text[0] == '\u26A1')
+        format.FormatFlags |= StringFormatFlags.NoClip;
+        format.Trimming = StringTrimming.None;
+        float Width(string text, Font font) => graphics.MeasureString(text, font, new SizeF(8192, 512), format).Width;
+        var dip = regular.SizeInPoints * graphics.DpiY / (72f * 13f);
+        var gap = 4 * dip;
+        var diameter = 12 * dip;
+        var separator = 18 * dip;
+        var width = (variant.Metrics.Length - 1) * separator;
+        foreach (var item in variant.Metrics)
         {
-            var body = text[1] == ' ' ? text[2..] : text[1..];
-            return ("\u26A1", body);
+            if (item.IsContext)
+                width += diameter + gap;
+            else if (item.Label.Length > 0)
+                width += Width(item.Label, regular) + gap;
+            width += Width(item.Value, item.Label.Length > 0 || item.IsContext ? emphasis : regular);
         }
 
-        return (string.Empty, text);
-    }
+        if (bounds is not Rectangle box)
+            return width;
 
-    /// <summary>The width the strip line will occupy, in device pixels, using the same split layout.</summary>
-    private static double MeasureStripLine(Graphics graphics, string text, Font textFont, Font iconFont)
-    {
-        var (icon, body) = SplitLeadingIcon(text);
-        using var format = CreateFormat(TextAlignment.Near);
-        if (icon.Length == 0)
+        var dark = _palette.Value.GetBrightness() > 0.5f;
+        using var label = new SolidBrush(dark ? Color.FromArgb(194, 193, 191) : Color.FromArgb(111, 107, 105));
+        using var value = new SolidBrush(dark ? Color.FromArgb(239, 238, 236) : Color.FromArgb(56, 52, 50));
+        using var muted = new SolidBrush(dark ? Color.FromArgb(135, 132, 131) : Color.FromArgb(196, 192, 189));
+        using var shade = new SolidBrush(_palette.TextShadow);
+        var x = box.Left + (box.Width - width) / 2;
+        var center = box.Top + box.Height / 2f;
+
+        void DrawText(string text, Font font, Brush brush)
         {
-            return graphics.MeasureString(text, textFont, new SizeF(8192f, 512f), format).Width;
+            var rect = new RectangleF(x, box.Top, box.Width, box.Height);
+            if (shadow)
+            {
+                var shifted = rect;
+                shifted.Offset(0, dip);
+                graphics.DrawString(text, font, shade, shifted, format);
+            }
+            graphics.DrawString(text, font, brush, rect, format);
+            x += Width(text, font);
         }
 
-        return graphics.MeasureString(icon, iconFont, new SizeF(512f, 512f), format).Width
-            + MeasureSpaceAdvance(graphics, textFont)
-            + graphics.MeasureString(body, textFont, new SizeF(8192f, 512f), format).Width;
-    }
-
-    /// <summary>
-    /// The advance of one space, in device pixels.
-    ///
-    /// <para><c>StringFormat.GenericTypographic</c> — which the strip uses everywhere else so that no
-    /// extra padding is added around glyphs — deliberately reports a whitespace-only string as zero
-    /// wide. Measuring the gap between the lightning glyph and the numbers with it therefore produced
-    /// no gap at all and rendered "⚡113". <c>MeasureTrailingSpaces</c> is the flag that turns the
-    /// whitespace back on, and it only affects this one measurement.</para>
-    /// </summary>
-    private static double MeasureSpaceAdvance(Graphics graphics, Font font)
-    {
-        using var format = new StringFormat(StringFormat.GenericTypographic)
+        for (var index = 0; index < variant.Metrics.Length; index++)
         {
-            FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces
-        };
-        return graphics.MeasureString(" ", font, new SizeF(512f, 512f), format).Width;
+            var item = variant.Metrics[index];
+            if (index > 0)
+            {
+                var radius = 0.8f * dip;
+                graphics.FillEllipse(muted, x + separator / 2 - radius, center - radius, 2 * radius, 2 * radius);
+                x += separator;
+            }
+
+            if (item.IsContext)
+            {
+                var stroke = 2.5f * dip;
+                var circle = new RectangleF(x + stroke / 2, center - (diameter - stroke) / 2,
+                    diameter - stroke, diameter - stroke);
+                using var track = new Pen(dark ? Color.FromArgb(115, 113, 115) : Color.FromArgb(211, 208, 205), stroke);
+                using var arc = new Pen(dark ? Color.FromArgb(179, 142, 255) : Color.FromArgb(120, 57, 238), stroke);
+                graphics.DrawEllipse(track, circle);
+                if (_presentation.ContextPercent > 0)
+                    graphics.DrawArc(arc, circle, -90f, (float)(_presentation.ContextPercent * 3.6));
+                x += diameter + gap;
+            }
+            else if (item.Label.Length > 0)
+            {
+                DrawText(item.Label, regular, label);
+                x += gap;
+            }
+            DrawText(item.Value, item.Label.Length > 0 || item.IsContext ? emphasis : regular, value);
+        }
+        return width;
     }
-
-    private static double EmPixels(Font font, Graphics graphics) =>
-        font.SizeInPoints * graphics.DpiY / 72d;
-
-    private static double AscentPixels(Font font, Graphics graphics) =>
-        font.FontFamily.GetCellAscent(font.Style) / (double)font.FontFamily.GetEmHeight(font.Style)
-        * EmPixels(font, graphics);
-
-    private static double DescentPixels(Font font, Graphics graphics) =>
-        font.FontFamily.GetCellDescent(font.Style) / (double)font.FontFamily.GetEmHeight(font.Style)
-        * EmPixels(font, graphics);
 
     private static StringFormat CreateFormat(TextAlignment alignment)
     {
@@ -1617,13 +1474,6 @@ internal sealed class TokenStripForm : Form
             _ => StringAlignment.Near
         };
         return format;
-    }
-
-    private static int MeasureWidth(Graphics graphics, string text, Font font)
-    {
-        using var format = CreateFormat(TextAlignment.Near);
-        return (int)Math.Ceiling(
-            graphics.MeasureString(text, font, new SizeF(4096f, 4096f), format).Width);
     }
 
     private static GraphicsPath CreateRoundedRectanglePath(Rectangle rectangle, int radius)

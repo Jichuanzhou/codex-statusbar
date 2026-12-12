@@ -1571,6 +1571,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         Point? manualTopLeft = null;
         if (dock is null && _settings.ManualPlacementEnabled)
         {
+            _form.SetCapsuleVariant(0);
+            dockedSize = CapsuleSizeFor(target);
             var snapshot = SnapshotFromSettings();
             var targets = CreateAttachmentTargets(target);
             manualTopLeft = ResolveManualTopLeft(target, snapshot, targets);
@@ -1743,8 +1745,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         var visibleHost = OverlayLayoutCalculator.ResolveVisibleHost(target.HostWindow);
         return new DebugDiagnostics.DockedPositionReport(
             _lastDock,
-            OverlayLayoutCalculator.ResolveReferenceLeft(_lastDock, visibleHost, dpi),
-            OverlayLayoutCalculator.ResolveRowCenterY(_lastDock, visibleHost, dpi),
+            _lastDock.ReferenceRect.Left,
+            _lastDock.RowCenterY,
             OverlayLayoutCalculator.ResolveStripLeftLimit(_lastDock, visibleHost, dpi),
             _responsiveLevel,
             OverlaySettings.SanitizeContextGap(_settings.ContextGapDip),
@@ -1767,13 +1769,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         dock,
         OverlaySettings.SanitizeContextGap(_settings.ContextGapDip));
 
-    /// <summary>
-    /// The dock reference for this frame, or null when the strip is not in the docked mode.
-    ///
-    /// <para>When UI Automation has nothing yet — and only then — the snapshot degrades to the
-    /// window-level rung, which is still bottom-right anchored with measured DIP offsets rather than
-    /// a fraction of the window.</para>
-    /// </summary>
+    /// <summary>Null selects manual placement. A missing UIA reference keeps automatic docking hidden.</summary>
     private ComposerDockSnapshot? ResolveDock(CodexWindowTarget target)
     {
         if (_settings.PositionMode != OverlayPositionMode.ComposerContextLeft)
@@ -1859,20 +1855,17 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             return snapshot;
         }
 
+        var reference = shiftReference
+            ? PositionFastPathRules.ReAnchor(snapshot.ReferenceRect, referenceAnchor, hostBounds)
+            : snapshot.ReferenceRect;
+        IntRect ShiftSibling(IntRect rect) => shiftSiblings
+            ? PositionFastPathRules.ReAnchor(rect, siblingAnchor, hostBounds) : rect;
         return snapshot with
         {
-            ReferenceRect = shiftReference
-                ? PositionFastPathRules.ReAnchor(snapshot.ReferenceRect, referenceAnchor, hostBounds)
-                : snapshot.ReferenceRect,
-            RowRect = shiftSiblings
-                ? PositionFastPathRules.ReAnchor(snapshot.RowRect, siblingAnchor, hostBounds)
-                : snapshot.RowRect,
-            ComposerRect = shiftSiblings
-                ? PositionFastPathRules.ReAnchor(snapshot.ComposerRect, siblingAnchor, hostBounds)
-                : snapshot.ComposerRect,
-            LeftClusterRect = shiftSiblings
-                ? PositionFastPathRules.ReAnchor(snapshot.LeftClusterRect, siblingAnchor, hostBounds)
-                : snapshot.LeftClusterRect
+            ReferenceRect = reference,
+            RowRect = snapshot.Source == ComposerReferenceSource.UiaModel ? reference : ShiftSibling(snapshot.RowRect),
+            ComposerRect = ShiftSibling(snapshot.ComposerRect),
+            LeftClusterRect = ShiftSibling(snapshot.LeftClusterRect)
         };
     }
 
@@ -1887,13 +1880,21 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     {
         var dpi = target.HostWindow.Dpi;
         var scale = ManualAttachmentRules.SanitizeScale(_settings.OverlayScalePercent);
+        if (!dock.HasReference)
+        {
+            return null;
+        }
+
         var widths = _form.MeasureCapsuleWidthsDip();
-        var availableDip = AvailableStripWidthDip(target, dock);
+        var visibleHost = OverlayLayoutCalculator.ResolveVisibleHost(target.HostWindow);
+        var left = OverlayLayoutCalculator.ResolveStripLeftLimit(dock, visibleHost, dpi);
+        var available = OverlayLayoutCalculator.DockRight(dock, dpi, _settings.ContextGapDip)
+            - Math.Max(visibleHost.Left, left);
 
         var chosen = -1;
         for (var index = 0; index < widths.Length; index++)
         {
-            if (widths[index] <= availableDip)
+            if (OverlayLayoutCalculator.GetCapsuleSizeForText(widths[index], dpi, scale).Width <= available)
             {
                 chosen = index;
                 break;
@@ -1908,7 +1909,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         // longer is what would print the full strip over the permission chip, so a level is only ever
         // raised once the reference rectangle has stopped moving.
         var referenceMoved = dock.ReferenceRect != _lastDockReferenceRect;
-        if (referenceMoved && chosen > _responsiveLevel)
+        if (referenceMoved && chosen >= 0 && chosen < _responsiveLevel && _responsiveLevel < widths.Length)
         {
             chosen = _responsiveLevel;
         }
@@ -1920,19 +1921,6 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         return chosen < 0
             ? null
             : OverlayLayoutCalculator.GetCapsuleSizeForText(widths[chosen], dpi, scale);
-    }
-
-    /// <summary>The width budget for the strip, in DIP: from the reference leftwards to the composer's own buttons.</summary>
-    private double AvailableStripWidthDip(CodexWindowTarget target, ComposerDockSnapshot dock)
-    {
-        var dpi = target.HostWindow.Dpi;
-        var visibleHost = OverlayLayoutCalculator.ResolveVisibleHost(target.HostWindow);
-        var referenceLeft = OverlayLayoutCalculator.ResolveReferenceLeft(dock, visibleHost, dpi);
-        var leftLimit = OverlayLayoutCalculator.ResolveStripLeftLimit(dock, visibleHost, dpi);
-        var gap = ManualAttachmentRules.DipToPixels(
-            OverlaySettings.SanitizeContextGap(_settings.ContextGapDip),
-            dpi);
-        return ManualAttachmentRules.PixelsToDip(referenceLeft - gap - leftLimit, dpi);
     }
 
     /// <summary>

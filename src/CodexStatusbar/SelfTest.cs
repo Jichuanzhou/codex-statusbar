@@ -263,9 +263,7 @@ internal static class SelfTest
         foreach (var (label, dock, expectedRight) in new[]
         {
             ("uia-context", context, 1708 - 15),
-            ("uia-model", modelOnly, 1738 - 30 - 15),
-            ("uia-composer", composerOnly, 2100 - 392 - 15),
-            ("window-fallback", windowOnly, 2356 - 648 - 15)
+            ("uia-model", modelOnly, 1738 - 15)
         })
         {
             var layout = OverlayLayoutCalculator.Calculate(new OverlayLayoutRequest(
@@ -297,6 +295,20 @@ internal static class SelfTest
 
         // Vertical alignment is against the toolbar row's own box, not the icon: the Context icon is
         // 2.5 px below the row centre because of its own `vertical-align: middle`.
+        var toolbar = new OverlayLayoutRequest(host, AnchorMode.Auto, false, 0, false,
+            CapsuleSize: size, Dock: modelOnly);
+        foreach (var missing in new[] { composerOnly, windowOnly, ComposerDockSnapshot.Empty })
+        {
+            Check($"hide until the toolbar is measured ({missing.Source})",
+                OverlayLayoutCalculator.Calculate(toolbar with { Dock = missing }).State,
+                OverlayVisualState.HiddenForSpace);
+        }
+
+        var narrow = modelOnly with { LeftClusterRect = new IntRect(995, 1385, 405, 42) };
+        Check("honour both gaps when glyphs fit but the padded strip does not",
+            OverlayLayoutCalculator.Calculate(toolbar with { Dock = narrow }).State,
+            OverlayVisualState.HiddenForSpace);
+
         var docked = OverlayLayoutCalculator.Calculate(new OverlayLayoutRequest(
             host,
             AnchorMode.TitleBarTopRight,
@@ -342,32 +354,28 @@ internal static class SelfTest
             1185 + 6);
 
         // ---- the responsive ladder -------------------------------------------------
-        var variants = OverlayPresentationBuilder.BuildCapsuleVariants(
-            "192", "2.4M", "95%", hasUsage: true);
-        Check("four verbosity levels", variants.Count, 4L);
-        Check("level 0 is the full strip", variants[0], "⚡ 192 tok/s · 2.4M tok · Cache 95%");
-        Check("level 1 drops the unit words", variants[1], "⚡ 192 t/s · 2.4M · 95%");
-        Check("level 2 drops the glyph as well", variants[2], "192 t/s · 2.4M · 95%");
-        Check("level 3 keeps the two unit-free quantities", variants[3], "2.4M · 95%");
-        for (var index = 1; index < variants.Count; index++)
-        {
-            Check(
-                $"level {index} is strictly shorter than level {index - 1}",
-                variants[index].Length < variants[index - 1].Length,
-                true);
-        }
-
-        var waiting = OverlayPresentationBuilder.BuildCapsuleVariants("--", "--", "--", hasUsage: false);
-        Check("before any usage every number is --", waiting[0], "⚡ -- tok/s · -- tok · Cache --");
-        Check("the cache is never rendered as 0% when input is zero", waiting[3], "-- · --");
-
-        // ---- the glyph split -------------------------------------------------------
-        var split = TokenStripForm.SplitLeadingIcon("⚡ 192 tok/s · 2.4M tok · Cache 95%");
-        Check("the lightning glyph is split off", split.Icon, "⚡");
-        Check("the rest of the line is left intact", split.Body, "192 tok/s · 2.4M tok · Cache 95%");
-        var noIcon = TokenStripForm.SplitLeadingIcon("2.4M · 95%");
-        Check("a line without the glyph is untouched", noIcon.Icon.Length, 0L);
-        Check("and keeps its text", noIcon.Body, "2.4M · 95%");
+        var state = new RolloutStreamState();
+        state.ObserveLine("""
+            {"type":"event_msg","payload":{"type":"token_count","info":null,
+             "rate_limits":{"limit_id":"codex","primary":{"window_minutes":10080,"used_percent":24},
+                            "secondary":{"window_minutes":300,"used_percent":32,"resets_at":200}}}}
+            """);
+        state.ObserveLine("""
+            {"type":"event_msg","payload":{"type":"token_count","rate_limits":{
+             "limit_id":"other","primary":{"window_minutes":300,"used_percent":99}}}}
+            """);
+        Check("expired quota is unknown", state.FiveHourLimit?.RemainingAt(200) is null, true);
+        var snapshot = new TokenSnapshot("test", "", 4_400_000, 4_300_000, 4_222_600, 100_000,
+            0, 60_000, 200_000, DateTime.UnixEpoch,
+            FiveHourRemaining: state.FiveHourLimit?.RemainingAt(199),
+            WeeklyRemaining: state.WeeklyLimit?.RemainingAt(199));
+        var variants = OverlayPresentationBuilder.BuildCapsuleVariants(snapshot);
+        Check("full strip uses quota remaining and context used", variants[0].Text,
+            "5h 68% · 周 76% · 4.4M tok · 缓存 98.2% · ◔ 30%");
+        Check("narrow strip keeps context", variants[^1].Text, "4.4M · ◔ 30%");
+        Check("unknown quotas, cache and context show placeholders",
+            OverlayPresentationBuilder.BuildCapsuleVariants(null)[0].Text,
+            "5h -- · 周 -- · -- tok · 缓存 -- · ◔ --");
     }
 
     /// <summary>Enum-valued check; reports the names rather than the underlying numbers.</summary>

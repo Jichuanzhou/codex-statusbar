@@ -220,6 +220,8 @@ internal sealed class RolloutReader
         State.OutputTokens = 0;
         State.ReasoningOutputTokens = 0;
         State.TotalTokens = 0;
+        State.FiveHourLimit = null;
+        State.WeeklyLimit = null;
         State.ContextUsedTokens = 0;
         State.ContextWindowTokens = 0;
         State.HasCumulativeUsage = false;

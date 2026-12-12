@@ -9,6 +9,16 @@ internal sealed record OverlayMetric(
     string Value,
     bool HasValue);
 
+internal sealed record StripMetric(string Label, string Value, bool IsContext = false)
+{
+    public string Text => IsContext ? "◔ " + Value : Label.Length > 0 ? Label + " " + Value : Value;
+}
+
+internal sealed record StripVariant(params StripMetric[] Metrics)
+{
+    public string Text => string.Join(" · ", Metrics.Select(metric => metric.Text));
+}
+
 internal sealed record OverlayPresentation(
     OverlayMetric Primary,
     OverlayMetric Secondary,
@@ -16,61 +26,39 @@ internal sealed record OverlayPresentation(
     double ContextPercent,
     bool ShowContextProgress,
     string? StatusText,
-    string? CapsuleText = null,
-    IReadOnlyList<string>? CapsuleVariants = null)
+    IReadOnlyList<StripVariant> Variants)
 {
-    /// <summary>
-    /// The collapsed strip's text at every supported verbosity, widest first. The last entry is the
-    /// narrowest form that still carries all three metrics; callers pick the first one that fits and
-    /// hide the strip when none does.
-    /// </summary>
-    public IReadOnlyList<string> Variants => CapsuleVariants ?? (CapsuleText is null ? [] : [CapsuleText]);
-
-    /// <summary>The separator between the three metrics. A middle dot with single spaces: the double
-    /// and triple spaces the strip used to carry read as a HUD, not as a native toolbar label.</summary>
-    private const string Separator = " · ";
-
-    /// <summary>The narrowest variant that is still worth showing: total and cache, no speed.</summary>
-    public string NarrowestVariant => Variants.Count > 0 ? Variants[^1] : string.Empty;
+    public string CapsuleText => Variants[0].Text;
 }
 
 internal static class OverlayPresentationBuilder
 {
     private const string NoValue = "—";
 
-    /// <summary>The separator between the three metrics. A middle dot with single spaces: the double
-    /// and triple spaces the strip used to carry read as a HUD, not as a native toolbar label.</summary>
-    private const string Separator = " · ";
+    private static string Percent(double? value, string format = "0") =>
+        value is double number ? number.ToString(format, CultureInfo.InvariantCulture) + "%" : "--";
 
-    /// <summary>The collapsed strip before any conversation is known.</summary>
-    public const string WaitingCapsuleText = "⚡ -- tok/s · -- tok · Cache --";
-
-    /// <summary>
-    /// The strip's verbosity ladder, widest first. Level 0 is what the user sees at normal widths —
-    /// the full wording is never abbreviated by default; the shorter forms exist only to keep the
-    /// strip from colliding with the composer's own buttons when Codex is dragged very narrow.
-    /// </summary>
-    public static IReadOnlyList<string> BuildCapsuleVariants(
-        string tps,
-        string total,
-        string cache,
-        bool hasUsage)
+    // Full toolbar first. Narrower widths keep the context gauge and token count.
+    internal static IReadOnlyList<StripVariant> BuildCapsuleVariants(TokenSnapshot? snapshot)
     {
-        var tokens = hasUsage ? total : "--";
-        var cacheText = hasUsage ? cache : "--";
+        var fiveHour = new StripMetric("5h", Percent(snapshot?.FiveHourRemaining));
+        var week = new StripMetric("周", Percent(snapshot?.WeeklyRemaining));
+        var tokenText = snapshot is { HasUsage: true }
+            ? MetricFormat.CompactTokens(snapshot.TotalTokens > 0
+                ? snapshot.TotalTokens : snapshot.InputTokens + snapshot.OutputTokens)
+            : "--";
+        var total = new StripMetric("", tokenText);
+        var cache = new StripMetric("缓存", Percent(
+            snapshot?.BaselineSource == "state-db" && snapshot.OutputTokens == 0
+                ? null : snapshot?.CacheHitPercent, "0.0"));
+        var context = new StripMetric("", Percent(snapshot is { ContextWindowTokens: > 0, ContextUsedTokens: > 0 }
+            ? snapshot.ContextPercent : null), IsContext: true);
         return
         [
-            // 0 — full
-            $"⚡ {tps} tok/s{Separator}{tokens} tok{Separator}Cache {cacheText}",
-
-            // 1 — drop the unit suffix from the token count and the "Cache" word
-            $"⚡ {tps} t/s{Separator}{tokens}{Separator}{cacheText}",
-
-            // 2 — drop the lightning glyph too
-            $"{tps} t/s{Separator}{tokens}{Separator}{cacheText}",
-
-            // 3 — the two quantities that need no unit: total tokens and cache ratio
-            $"{tokens}{Separator}{cacheText}"
+            new(fiveHour, week, new("", tokenText + " tok"), cache, context),
+            new(fiveHour, week, total, context),
+            new(total, cache, context),
+            new(total, context)
         ];
     }
 
@@ -88,8 +76,7 @@ internal static class OverlayPresentationBuilder
             0,
             false,
             SanitizeSingleLine(statusText),
-            WaitingCapsuleText,
-            BuildCapsuleVariants("--", "--", "--", hasUsage: false));
+            BuildCapsuleVariants(null));
     }
 
     public static OverlayPresentation Create(
@@ -110,9 +97,8 @@ internal static class OverlayPresentationBuilder
                 secondaryField,
                 field => CreateMetric(snapshot, field, contextPercent)),
             contextPercent,
-            (visibleFields & DisplayField.ContextPercent) != 0,
+            (visibleFields & DisplayField.ContextPercent) != 0 && snapshot.ContextWindowTokens > 0,
             null,
-            BuildCapsuleVariants(snapshot)[0],
             BuildCapsuleVariants(snapshot));
     }
 
@@ -163,28 +149,6 @@ internal static class OverlayPresentationBuilder
         };
     }
 
-    /// <summary>
-    /// The collapsed strip at every verbosity, widest first, as one line each:
-    /// <c>⚡ 243 tok/s · 5.7M tok · Cache 98%</c>.
-    ///
-    /// Total is rendered as <c>input + output</c> — the strict definition — not as the carrier's
-    /// own <c>total_tokens</c> field, so what is displayed is literally the documented formula.
-    /// Cache renders as <c>--</c> when input is 0, never as 0% or NaN. TPS renders as <c>--</c>
-    /// whenever it is unknown, and gains a leading <c>~</c> while it is a held value.
-    /// </summary>
-    public static IReadOnlyList<string> BuildCapsuleVariants(TokenSnapshot snapshot)
-    {
-        ArgumentNullException.ThrowIfNull(snapshot);
-        return BuildCapsuleVariants(
-            MetricFormat.FormatTps(snapshot.Tps, snapshot.TpsHeld),
-            MetricFormat.CompactTokens(snapshot.InputTokens + snapshot.OutputTokens),
-            MetricFormat.FormatCachePercentCompact(snapshot.InputTokens, snapshot.CachedInputTokens),
-            snapshot.HasUsage);
-    }
-
-    /// <summary>The widest variant — what the strip shows whenever there is room for it.</summary>
-    public static string BuildCapsuleText(TokenSnapshot snapshot) => BuildCapsuleVariants(snapshot)[0];
-
     private static void ValidateHighlightedFields(DisplayField primaryField, DisplayField secondaryField)
     {
         if (!DisplayFieldRules.IsSingleSupported(primaryField)
@@ -225,10 +189,10 @@ internal static class OverlayPresentationBuilder
             DisplayField.Input => FormatTokenCount(snapshot.InputTokens),
             DisplayField.Output => FormatTokenCount(snapshot.OutputTokens),
             DisplayField.CacheHit => FormatTokenCount(snapshot.CachedInputTokens),
-            DisplayField.CacheHitRate => $"{snapshot.CacheHitPercent:0}%",
+            DisplayField.CacheHitRate => Percent(snapshot.CacheHitPercent, "0.0"),
             DisplayField.CacheMiss => FormatTokenCount(snapshot.UncachedInputTokens),
             DisplayField.Context => $"{FormatTokenCount(snapshot.ContextUsedTokens)} / {FormatTokenCount(snapshot.ContextWindowTokens)}",
-            DisplayField.ContextPercent => $"{contextPercent:0}%",
+            DisplayField.ContextPercent => snapshot.ContextWindowTokens > 0 ? Percent(contextPercent) : "--",
             DisplayField.Reasoning => FormatTokenCount(snapshot.ReasoningOutputTokens),
             DisplayField.Thread => ShortThreadId(snapshot.ThreadId),
             DisplayField.Tps => FormatTpsValue(snapshot),

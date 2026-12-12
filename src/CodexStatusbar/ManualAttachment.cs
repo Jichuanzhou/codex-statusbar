@@ -143,15 +143,6 @@ internal static class ManualAttachmentRules
     /// <summary>Always keep at least this much of the strip on screen when it cannot fit outright.</summary>
     public const int MinimumVisibleDip = 12;
 
-    /// <summary>
-    /// Distance from the Context indicator's left edge to the model selector's left edge. Measured
-    /// live on the real composer (30 physical px at 150%) and stable across every window geometry
-    /// tested, because both controls sit in the same right-hand cluster. It is only used by the
-    /// fallback that docks against the model selector when the Context indicator itself is not
-    /// exposed by UI Automation.
-    /// </summary>
-    public const double ContextReservedDip = 20d;
-
     /// <summary>The smallest gap that still reads as a gap rather than a collision.</summary>
     public const double MinimumDockGapDip = 4d;
 

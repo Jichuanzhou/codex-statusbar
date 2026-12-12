@@ -93,18 +93,6 @@ internal static class OverlayLayoutCalculator
     private const int LegacyHeaderOffsetDip = 56;
     private const int LegacyBottomOffsetDip = 70;
 
-    // Fallback reserves, in DIP, for when UI Automation cannot see the Context indicator itself.
-    // All four were measured on the real composer at 150% (composer right 2100, composer bottom
-    // 1439, Context left 1708, row centre 1406, window right 2356, window bottom 1468) and are
-    // bottom-right anchored: they describe where the toolbar's right-hand cluster sits relative to
-    // a container corner, which is what survives a window resize. They are the last two rungs of
-    // the ladder and exist so that a Codex update which hides its accessibility tree degrades to a
-    // slightly wrong position rather than to no strip at all.
-    private const double ComposerRightReserveDip = 261.3;
-    private const double ComposerBottomReserveDip = 22.0;
-    private const double WindowRightReserveDip = 432.0;
-    private const double WindowBottomReserveDip = 41.3;
-
     /// <summary>
     /// How much room the composer's own left-hand control cluster takes, in DIP, when UI Automation
     /// cannot measure it. 160 DIP comfortably clears the "+" button and the permission chip.
@@ -131,7 +119,7 @@ internal static class OverlayLayoutCalculator
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.HostWindow);
 
-        if (request.Dock is { } dock && dock.Source != ComposerReferenceSource.None)
+        if (request.Dock is { } dock)
         {
             return CalculateDocked(request, dock);
         }
@@ -152,11 +140,6 @@ internal static class OverlayLayoutCalculator
             ScaleOverlayDip(textWidthDip + (2 * CapsulePaddingXDip), dpi, scalePercent),
             ScaleOverlayDip(CapsuleHeightDip, dpi, scalePercent));
 
-    /// <summary>The width the docked reference reserves for the Context indicator when only the model selector
-    /// can be located, in physical pixels.</summary>
-    public static int GetContextReservedPixels(uint dpi) =>
-        ScaleSystemDip(ManualAttachmentRules.ContextReservedDip, dpi);
-
     /// <summary>The host window's rectangle clipped to the working area — what is actually on screen.</summary>
     public static IntRect ResolveVisibleHost(CodexWindowInfo host)
     {
@@ -176,39 +159,10 @@ internal static class OverlayLayoutCalculator
     public static bool IsUnusableRect(IntRect rect) =>
         rect.IsEmpty || rect.X <= -30000 || rect.Y <= -30000;
 
-    /// <summary>
-    /// The x the strip's right edge is measured against, for whichever rung of the ladder produced
-    /// <paramref name="dock"/>. Shared by the placement and by the responsive width budget so the two
-    /// can never disagree about where the Context indicator is.
-    /// </summary>
-    public static int ResolveReferenceLeft(ComposerDockSnapshot dock, IntRect visibleHost, uint dpi)
-    {
-        ArgumentNullException.ThrowIfNull(dock);
-        return dock.Source switch
-        {
-            ComposerReferenceSource.UiaModel =>
-                dock.ReferenceRect.Left - GetContextReservedPixels(dpi),
-            ComposerReferenceSource.UiaComposer =>
-                dock.ComposerRect.Right - ScaleSystemDip(ComposerRightReserveDip, dpi),
-            ComposerReferenceSource.Window =>
-                visibleHost.Right - ScaleSystemDip(WindowRightReserveDip, dpi),
-            _ => dock.ReferenceRect.Left
-        };
-    }
-
-    /// <summary>The toolbar row's vertical centre, for whichever rung of the ladder produced <paramref name="dock"/>.</summary>
-    public static int ResolveRowCenterY(ComposerDockSnapshot dock, IntRect visibleHost, uint dpi)
-    {
-        ArgumentNullException.ThrowIfNull(dock);
-        return dock.Source switch
-        {
-            ComposerReferenceSource.UiaComposer =>
-                dock.ComposerRect.Bottom - ScaleSystemDip(ComposerBottomReserveDip, dpi),
-            ComposerReferenceSource.Window =>
-                visibleHost.Bottom - ScaleSystemDip(WindowBottomReserveDip, dpi),
-            _ => dock.RowCenterY
-        };
-    }
+    // Fit and place against the same physical bounds, including padding and the minimum gap.
+    public static int DockRight(ComposerDockSnapshot dock, uint dpi, double gapDip) =>
+        dock.ReferenceRect.Left - ScaleSystemDip(
+            Math.Max(ManualAttachmentRules.MinimumDockGapDip, OverlaySettings.SanitizeContextGap(gapDip)), dpi);
 
     /// <summary>
     /// The leftmost x the strip may reach without covering the composer's own left-hand controls.
@@ -299,32 +253,17 @@ internal static class OverlayLayoutCalculator
             return Hidden(host.Dpi, ExpansionDirection.Down, scalePercent);
         }
 
-        var referenceLeft = ResolveReferenceLeft(dock, visibleHost, dpi);
-        var rowCenterY = ResolveRowCenterY(dock, visibleHost, dpi);
-
-        var gap = Math.Max(
-            ScaleSystemDip(ManualAttachmentRules.MinimumDockGapDip, dpi),
-            ScaleSystemDip(OverlaySettings.SanitizeContextGap(request.ContextGapDip), dpi));
-
-        var desired = new IntRect(
-            referenceLeft - gap - size.Width,
-            rowCenterY - (size.Height / 2),
-            size.Width,
-            size.Height);
-
+        // A window corner is unrelated to the centred editor. During UIA replacement wait
+        // for a measured toolbar instead of moving the strip across the model and send buttons.
+        var right = DockRight(dock, dpi, request.ContextGapDip);
         var leftLimit = ResolveStripLeftLimit(dock, visibleHost, dpi);
-        if (desired.Left < leftLimit)
+        var capsuleScreen = new IntRect(right - size.Width, dock.RowCenterY - size.Height / 2,
+            size.Width, size.Height);
+        if (!dock.HasReference || capsuleScreen.Left < leftLimit
+            || !PositionFastPathRules.IsInside(capsuleScreen, visibleHost))
         {
-            // The strip would sit on top of the composer's own buttons. The responsive policy is
-            // expected to have shortened it already; if it still does not fit, keep it out of the way
-            // rather than printing text over the toolbar.
-            desired = desired with { X = leftLimit };
+            return Hidden(host.Dpi, ExpansionDirection.Down, scalePercent);
         }
-
-        var capsuleScreen = ClampToVisible(
-            desired,
-            workingArea,
-            ScaleSystemDip(ManualAttachmentRules.MinimumVisibleDip, dpi));
 
         var collapsed = Collapsed(
             host.Dpi,

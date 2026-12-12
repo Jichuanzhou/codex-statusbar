@@ -605,6 +605,12 @@ internal sealed class TpsTracker
     private bool _activityAfterMeasurement;
 }
 
+internal readonly record struct RateWindow(double UsedPercent, long? ResetsAt)
+{
+    public double? RemainingAt(long unixSeconds) =>
+        ResetsAt <= unixSeconds ? null : Math.Clamp(100 - UsedPercent, 0, 100);
+}
+
 /// <summary>
 /// Everything recovered from one rollout file. Cumulative usage comes from whichever carrier is
 /// newest in file order: <c>token_usage_record.payload.thread_token_usage</c> (Codex 0.159+) or
@@ -645,6 +651,9 @@ internal sealed class RolloutStreamState
     public long ReasoningOutputTokens { get; set; }
 
     public long TotalTokens { get; set; }
+
+    public RateWindow? FiveHourLimit { get; set; }
+    public RateWindow? WeeklyLimit { get; set; }
 
     public long ContextUsedTokens { get; set; }
 
@@ -809,8 +818,33 @@ internal sealed class RolloutStreamState
         Tps.CompleteTurn(TryGetLong(payload, "duration_ms"), TryGetLong(payload, "time_to_first_token_ms"));
     }
 
+    private void ObserveRateWindow(JsonElement limits, string key)
+    {
+        if (!limits.TryGetProperty(key, out var window) || window.ValueKind != JsonValueKind.Object
+            || !window.TryGetProperty("used_percent", out var used) || used.ValueKind != JsonValueKind.Number
+            || !used.TryGetDouble(out var percent) || !double.IsFinite(percent) || percent < 0)
+        {
+            return;
+        }
+
+        var sample = new RateWindow(percent, TryGetLong(window, "resets_at"));
+        switch (TryGetLong(window, "window_minutes"))
+        {
+            case 300: FiveHourLimit = sample; break;
+            case 10080: WeeklyLimit = sample; break;
+        }
+    }
+
     private void ObserveTokenCount(JsonElement payload)
     {
+        // Quota updates can arrive without token usage, and the window order is not fixed.
+        if (payload.TryGetProperty("rate_limits", out var limits) && limits.ValueKind == JsonValueKind.Object
+            && GetString(limits, "limit_id") is null or "codex")
+        {
+            ObserveRateWindow(limits, "primary");
+            ObserveRateWindow(limits, "secondary");
+        }
+
         if (!payload.TryGetProperty("info", out var info) || info.ValueKind != JsonValueKind.Object)
         {
             return;
