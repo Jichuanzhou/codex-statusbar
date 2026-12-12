@@ -59,6 +59,9 @@ internal static class SelfTest
             RunLegacyFixture(legacyFixture, stdout);
         }
 
+        Section("active conversation: ignore background reviews and child rollouts");
+        RunSessionSelection();
+
         Section("deduplication: the same usage must never be counted twice");
         RunDeduplication(stdout);
 
@@ -90,6 +93,50 @@ internal static class SelfTest
         stdout.WriteLine($"checks: {_checks}   failures: {_failures}");
         stdout.WriteLine($"RESULT: {(_failures == 0 ? "PASS" : "FAIL")}");
         return _failures == 0 ? 0 : 1;
+    }
+
+    private static void RunSessionSelection()
+    {
+        var directory = Directory.CreateTempSubdirectory("codex-statusbar-session-");
+        try
+        {
+            const string user = "11111111-1111-7111-8111-111111111111";
+            const string review = "22222222-2222-7222-8222-222222222222";
+            const string child = "33333333-3333-7333-8333-333333333333";
+            const string legacy = "44444444-4444-7444-8444-444444444444";
+            string Log(string id) => Path.Combine(directory.FullName, $"rollout-{id}.jsonl");
+            const string root = """{"type":"session_meta","payload":{"originator":"Codex Desktop","thread_source":"user","source":"vscode"}}""";
+            File.WriteAllLines(Log(user), [root]);
+            File.WriteAllLines(Log(review), [
+                """{"type":"session_meta","payload":{"originator":"Codex Desktop","thread_source":"guardian_review"}}""",
+                root]);
+            File.WriteAllLines(Log(child), [
+                """{"type":"session_meta","payload":{"originator":"Codex Desktop","source":{"subagent":{"other":"guardian"}}}}"""]);
+            File.WriteAllLines(Log(legacy), ["""{"type":"session_meta","payload":{"originator":"Codex Desktop"}}"""]);
+
+            var database = Path.Combine(directory.FullName, "absent.sqlite");
+            using var monitor = new TokenLogMonitor(directory.FullName, database);
+            monitor.PreferredThreadId = user;
+            Check("select desktop conversation", monitor.Poll()?.ThreadId, user);
+            var version = monitor.ActiveSessionVersion;
+            monitor.PreferredThreadId = review;
+            Check("review replaying parent header is ignored", monitor.Poll()?.ThreadId, user);
+            monitor.PreferredThreadId = child;
+            Check("subagent without thread_source is ignored", monitor.Poll()?.ThreadId, user);
+            Check("background activity does not reset reader", monitor.ActiveSessionVersion, version);
+            monitor.PreferredThreadId = legacy;
+            Check("switch to another desktop conversation with legacy metadata", monitor.Poll()?.ThreadId, legacy);
+
+            using var pinned = new TokenLogMonitor(directory.FullName, database)
+            {
+                PreferredThreadId = child, PinActiveSession = true, IsForcedPin = true
+            };
+            Check("explicit --thread still works", pinned.Poll()?.ThreadId, child);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 
     /// <summary>

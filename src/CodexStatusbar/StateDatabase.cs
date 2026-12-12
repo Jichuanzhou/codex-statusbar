@@ -8,7 +8,10 @@ internal sealed record StateThreadRecord(
     string? Title,
     string? RolloutPath,
     long TokensUsed,
-    long RecencyAtMs);
+    long RecencyAtMs,
+    string? Originator,
+    string? ThreadSource,
+    string? Source);
 
 /// <summary>
 /// Read-only access to <c>state_5.sqlite</c> through the SQLite library that ships with Windows
@@ -70,22 +73,18 @@ internal static class StateDatabase
 
         return QuerySingle(
             databasePath,
-            $"SELECT {ThreadColumns} FROM threads WHERE id = $id LIMIT 1",
+            "WHERE id = $id LIMIT 1",
             threadId);
     }
 
-    /// <summary>
-    /// The most recently viewed non-archived thread. This is the documented fallback when the
-    /// Codex IPC pipe is unavailable — never an aggregate across all of ~/.codex.
-    /// </summary>
-    public static StateThreadRecord? TryReadMostRecentThread(string databasePath) =>
-        QuerySingle(
-            databasePath,
-            $"SELECT {ThreadColumns} FROM threads WHERE archived = 0 " +
-            "ORDER BY recency_at_ms DESC LIMIT 1",
-            null);
+    // Background reviews can be newer than the active conversation. Keep stepping until
+    // the monitor recognises a desktop conversation, even on databases without source columns.
+    public static StateThreadRecord? TryReadMostRecentThread(
+        string databasePath, Func<StateThreadRecord, bool> accept) =>
+        QuerySingle(databasePath, "WHERE archived = 0 ORDER BY recency_at_ms DESC", null, accept);
 
-    private static StateThreadRecord? QuerySingle(string databasePath, string sql, string? parameter)
+    private static StateThreadRecord? QuerySingle(
+        string databasePath, string clause, string? parameter, Func<StateThreadRecord, bool>? accept = null)
     {
         if (!File.Exists(databasePath))
         {
@@ -95,7 +94,6 @@ internal static class StateDatabase
         IntPtr database = IntPtr.Zero;
         IntPtr statement = IntPtr.Zero;
         var databasePathPointer = IntPtr.Zero;
-        var sqlPointer = IntPtr.Zero;
         var parameterPointer = IntPtr.Zero;
         try
         {
@@ -105,10 +103,15 @@ internal static class StateDatabase
                 return null;
             }
 
-            sqlPointer = Marshal.StringToCoTaskMemUTF8(sql);
-            if (sqlite3_prepare_v2(database, sqlPointer, -1, out statement, IntPtr.Zero) != SqliteOk)
+            var sql = $"SELECT {ThreadColumns}, originator, thread_source, source FROM threads {clause}";
+            if (sqlite3_prepare_v2(database, sql, -1, out statement, IntPtr.Zero) != SqliteOk)
             {
-                return null;
+                // Older databases only have the original columns. Use the rollout header there.
+                sql = $"SELECT {ThreadColumns}, NULL, NULL, NULL FROM threads {clause}";
+                if (sqlite3_prepare_v2(database, sql, -1, out statement, IntPtr.Zero) != SqliteOk)
+                {
+                    return null;
+                }
             }
 
             if (parameter is not null)
@@ -120,17 +123,24 @@ internal static class StateDatabase
                 }
             }
 
-            if (sqlite3_step(statement) != SqliteRow)
+            while (sqlite3_step(statement) == SqliteRow)
             {
-                return null;
+                var record = new StateThreadRecord(
+                    ReadText(statement, 0) ?? string.Empty,
+                    ReadText(statement, 1),
+                    ReadText(statement, 2),
+                    sqlite3_column_int64(statement, 3),
+                    sqlite3_column_int64(statement, 4),
+                    ReadText(statement, 5),
+                    ReadText(statement, 6),
+                    ReadText(statement, 7));
+                if (accept is null || accept(record))
+                {
+                    return record;
+                }
             }
 
-            return new StateThreadRecord(
-                ReadText(statement, 0) ?? string.Empty,
-                ReadText(statement, 1),
-                ReadText(statement, 2),
-                sqlite3_column_int64(statement, 3),
-                sqlite3_column_int64(statement, 4));
+            return null;
         }
         catch (Exception exception) when (exception is DllNotFoundException
             or EntryPointNotFoundException
@@ -153,7 +163,6 @@ internal static class StateDatabase
             }
 
             FreeString(databasePathPointer);
-            FreeString(sqlPointer);
             FreeString(parameterPointer);
         }
     }
@@ -176,7 +185,9 @@ internal static class StateDatabase
     private static extern int sqlite3_open_v2(IntPtr filename, out IntPtr database, int flags, IntPtr vfs);
 
     [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-    private static extern int sqlite3_prepare_v2(IntPtr database, IntPtr sql, int byteCount, out IntPtr statement, IntPtr tail);
+    private static extern int sqlite3_prepare_v2(
+        IntPtr database, [MarshalAs(UnmanagedType.LPUTF8Str)] string sql, int byteCount,
+        out IntPtr statement, IntPtr tail);
 
     [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern int sqlite3_bind_text(IntPtr statement, int index, IntPtr value, int byteCount, IntPtr destructor);

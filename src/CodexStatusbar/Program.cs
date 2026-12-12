@@ -719,7 +719,7 @@ internal sealed class CodexIpcActiveThreadMonitor : IDisposable
 ///
 /// The active thread comes from the IPC <c>conversationId</c>. Restart recovery reads only the last
 /// 4 MB of that thread's rollout and then tracks appends from that byte offset. If the IPC is down,
-/// the most recently viewed non-archived thread from state_5.sqlite is used instead — never an
+/// the most recently viewed non-archived desktop conversation from state_5.sqlite is used instead — never an
 /// aggregate across all of ~/.codex.
 /// </summary>
 internal sealed class TokenLogMonitor : IDisposable
@@ -857,7 +857,7 @@ internal sealed class TokenLogMonitor : IDisposable
             return;
         }
 
-        var path = _readerPath ?? FindRolloutPath(_selectedThreadId);
+        var path = _readerPath ?? FindRolloutPath(_selectedThreadId, requireDesktopRoot: !IsForcedPin);
         if (path is null)
         {
             // A new conversation may have no rollout yet. Show placeholders
@@ -913,7 +913,12 @@ internal sealed class TokenLogMonitor : IDisposable
             }
             else if (_selectedThreadId is null && IsRootDesktopSession(path))
             {
-                SwitchActiveLog(path, ExtractThreadId(path), "rollout");
+                var threadId = ExtractThreadId(path);
+                var record = TryReadStateRecord(threadId);
+                if (IsDesktopCandidate(record))
+                {
+                    SwitchActiveLog(path, threadId, "rollout", record);
+                }
             }
         }
     }
@@ -931,7 +936,21 @@ internal sealed class TokenLogMonitor : IDisposable
             return;
         }
 
-        SwitchActiveLog(FindRolloutPath(threadId, requireDesktopRoot: !IsForcedPin), threadId, source);
+        var record = TryReadStateRecord(threadId);
+        var path = File.Exists(record?.RolloutPath)
+            ? record.RolloutPath
+            : FindRolloutPath(threadId, requireDesktopRoot: false);
+        if (!IsForcedPin && (!IsDesktopCandidate(record) || (path is not null && !IsRootDesktopSession(path))))
+        {
+            // A rejected route must not replace the current snapshot with its SQLite total.
+            if (_selectedThreadId is null)
+            {
+                SelectFromStateDatabase();
+            }
+            return;
+        }
+
+        SwitchActiveLog(path, threadId, source, record);
     }
 
     /// <summary>Maps a thread id to its rollout file by searching ~/.codex/sessions recursively.</summary>
@@ -969,7 +988,7 @@ internal sealed class TokenLogMonitor : IDisposable
     private void SelectFromStateDatabase()
     {
         _lastStateDatabaseQueryUtc = DateTime.UtcNow;
-        var record = StateDatabase.TryReadMostRecentThread(_stateDatabasePath);
+        var record = StateDatabase.TryReadMostRecentThread(_stateDatabasePath, IsDesktopConversation);
         if (record is null || string.IsNullOrWhiteSpace(record.Id))
         {
             return;
@@ -986,11 +1005,35 @@ internal sealed class TokenLogMonitor : IDisposable
         SwitchActiveLog(path, record.Id, "sqlite-fallback", record);
     }
 
+    // Desktop also launches guardian reviews and subagents with originator "Codex Desktop".
+    // Their source is an object, not the desktop's "vscode" string. Older sessions omit source.
+    private static bool IsDesktopSource(string? threadSource, string? source) =>
+        (threadSource is null or "" or "user" or "chatgpt_handoff" or "voice_chat")
+        && (source is null or "" or "vscode");
+
+    private static bool IsDesktopCandidate(StateThreadRecord? record) =>
+        record is null || ((record.Originator is null
+            || record.Originator.Equals("Codex Desktop", StringComparison.OrdinalIgnoreCase))
+            && IsDesktopSource(record.ThreadSource, record.Source));
+
+    private bool IsDesktopConversation(StateThreadRecord record)
+    {
+        if (string.IsNullOrWhiteSpace(record.Id) || !IsDesktopCandidate(record))
+        {
+            return false;
+        }
+
+        // A known desktop thread can supply its cumulative total before the log exists.
+        return File.Exists(record.RolloutPath)
+            ? IsRootDesktopSession(record.RolloutPath)
+            : record.Originator is not null;
+    }
+
     private bool IsRootDesktopSession(string path)
     {
-        if (_rootSessionCache.ContainsKey(path))
+        if (_rootSessionCache.TryGetValue(path, out var isRoot))
         {
-            return true;
+            return isRoot;
         }
 
         try
@@ -1014,24 +1057,23 @@ internal sealed class TokenLogMonitor : IDisposable
 
             using var document = JsonDocument.Parse(firstLine);
             var root = document.RootElement;
-            if (!root.TryGetProperty("type", out var type) || type.GetString() != "session_meta"
-                || !root.TryGetProperty("payload", out var payload))
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("type", out var type)
+                || type.ValueKind != JsonValueKind.String || !type.ValueEquals("session_meta")
+                || !root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object)
             {
                 return false;
             }
 
-            // Sub-agent rollouts replay the parent's session, so ONLY the first physical line is
-            // authoritative. Desktop root sessions carry originator == "Codex Desktop"; their source
-            // field is "vscode" for Desktop too, so nothing else may be required.
-            if (!payload.TryGetProperty("originator", out var originator)
-                || originator.ValueKind != JsonValueKind.String
-                || !string.Equals(originator.GetString(), "Codex Desktop", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            _rootSessionCache[path] = true;
-            return true;
+            // Only the first physical line is authoritative. A child can replay its parent's header.
+            isRoot = payload.TryGetProperty("originator", out var originator)
+                && originator.ValueKind == JsonValueKind.String
+                && string.Equals(originator.GetString(), "Codex Desktop", StringComparison.OrdinalIgnoreCase)
+                && IsDesktopSource(
+                    payload.TryGetProperty("thread_source", out var threadSource) ? threadSource.ToString() : null,
+                    payload.TryGetProperty("source", out var source) ? source.ToString() : null);
+            _rootSessionCache[path] = isRoot;
+            return isRoot;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
             or JsonException)
@@ -1040,11 +1082,11 @@ internal sealed class TokenLogMonitor : IDisposable
         }
     }
 
-    private void SwitchActiveLog(string? path, string? threadId, string source, StateThreadRecord? record = null)
+    private void SwitchActiveLog(string? path, string? threadId, string source, StateThreadRecord? record)
     {
         _selectedThreadId = threadId;
         _selectionSource = source;
-        _stateRecord = record ?? TryReadStateRecord(threadId);
+        _stateRecord = record;
         _reader = null;
         _readerPath = null;
         _baselineSource = "none";
