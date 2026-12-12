@@ -18,10 +18,8 @@ internal enum RolloutUpdateResult
 /// <summary>
 /// Offset-based incremental reader for one rollout JSONL file.
 ///
-/// Restart recovery reads only the last <see cref="TpsRules.TailReadBytes"/> bytes, then tracks
-/// appends from the byte offset where that tail read ended. Parsing is therefore O(new bytes) and
-/// sessions of 70-270 MB are never read whole. A partially written trailing line is kept for the
-/// next read and never parsed.
+/// The tail supplies current usage and TPS. A streaming pass over earlier records restores
+/// the context peak and compaction count. Subsequent reads only process new bytes.
 /// </summary>
 internal sealed class RolloutReader
 {
@@ -56,7 +54,7 @@ internal sealed class RolloutReader
     public string? HeadIdentity => _headIdentity;
 
     /// <summary>
-    /// Rebuilds state from the tail of the file only. The tail window may start inside an
+    /// Rebuilds current metrics from the tail of the file. The tail window may start inside an
     /// unfinished turn; <see cref="TpsTracker.TurnItemsComplete"/> then stays true only if the
     /// turn's <c>task_started</c> was inside the window, so a half-observed turn reports unknown TPS
     /// rather than 0.
@@ -66,7 +64,7 @@ internal sealed class RolloutReader
     /// been covered. The window must never be assumed to be "always enough": a future Codex could
     /// emit one enormous record, or a pathological session could hold no usable usage at all.
     /// Extending only happens when the tail genuinely had nothing, which the 501-file corpus shows
-    /// essentially never occurs, so the usual cost stays O(4 MB).
+    /// essentially never occurs, so full parsing usually covers just 4 MB.
     /// </summary>
     public void Initialize()
     {
@@ -120,6 +118,12 @@ internal sealed class RolloutReader
                 }
 
                 bytes = bytes[(firstNewline + 1)..];
+            }
+
+            if (tailStart > 0)
+            {
+                // Include the line crossing tailStart in the prefix, exactly once.
+                RecoverContextHistory(stream, length - bytes.Length);
             }
 
             ConsumeCompleteLines(bytes);
@@ -213,6 +217,40 @@ internal sealed class RolloutReader
         return RolloutUpdateResult.Updated;
     }
 
+    private void RecoverContextHistory(FileStream stream, long end)
+    {
+        stream.Position = 0;
+        var buffer = new byte[128 * 1024];
+        using var partial = new MemoryStream();
+        while (stream.Position < end)
+        {
+            var read = stream.Read(buffer, 0, (int)Math.Min(end - stream.Position, buffer.Length));
+            if (read == 0) break;
+            var start = 0;
+            while (start < read)
+            {
+                var newline = Array.IndexOf(buffer, (byte)'\n', start, read - start);
+                if (newline < 0)
+                {
+                    partial.Write(buffer, start, read - start);
+                    break;
+                }
+
+                if (partial.Length == 0)
+                {
+                    State.ObserveContextHistory(buffer.AsMemory(start, newline - start));
+                }
+                else
+                {
+                    partial.Write(buffer, start, newline - start);
+                    State.ObserveContextHistory(partial.GetBuffer().AsMemory(0, (int)partial.Length));
+                    partial.SetLength(0);
+                }
+                start = newline + 1;
+            }
+        }
+    }
+
     private void ResetState()
     {
         State.InputTokens = 0;
@@ -222,8 +260,7 @@ internal sealed class RolloutReader
         State.TotalTokens = 0;
         State.FiveHourLimit = null;
         State.WeeklyLimit = null;
-        State.ContextUsedTokens = 0;
-        State.ContextWindowTokens = 0;
+        State.ResetContext();
         State.HasCumulativeUsage = false;
         State.HasRolloutUsage = false;
         State.CurrentTurnId = null;
@@ -239,9 +276,9 @@ internal sealed class RolloutReader
     /// it is already valid JSON (i.e. the writer finished the line but has not yet flushed the
     /// newline); a genuinely half-written line stays pending.
     /// </summary>
-    private void ConsumeCompleteLines(byte[] bytes)
+    private void ConsumeCompleteLines(byte[] buffer)
     {
-        var buffer = _pending.Length == 0 ? bytes : Concat(_pending, bytes);
+        // Offset already excludes the unfinished suffix, so the next read includes it again.
         if (buffer.Length == 0)
         {
             _pending = [];
@@ -273,7 +310,7 @@ internal sealed class RolloutReader
         }
 
         var text = Encoding.UTF8.GetString(tail).Trim();
-        if (text.Length > 0 && text.StartsWith('{') && text.EndsWith('}'))
+        if (text.Length > 0 && text.StartsWith('{') && text.EndsWith('}') && IsCompleteObject(tail))
         {
             // A complete record whose trailing newline has not been flushed yet. A genuinely
             // half-written line never parses, so it stays pending for the next read.
@@ -291,6 +328,20 @@ internal sealed class RolloutReader
         }
 
         _pending = tail;
+    }
+
+    private static bool IsCompleteObject(ReadOnlySpan<byte> tail)
+    {
+        // The final '}' might only close the nested payload of a partial compaction record.
+        var reader = new System.Text.Json.Utf8JsonReader(tail, isFinalBlock: false, state: default);
+        try
+        {
+            return reader.Read() && reader.TrySkip();
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
     }
 
     private void ParseLine(byte[] buffer, int start, int count)
@@ -409,13 +460,5 @@ internal sealed class RolloutReader
         }
 
         return offset == count ? buffer : buffer[..offset];
-    }
-
-    private static byte[] Concat(byte[] first, byte[] second)
-    {
-        var result = new byte[first.Length + second.Length];
-        first.CopyTo(result, 0);
-        second.CopyTo(result, first.Length);
-        return result;
     }
 }

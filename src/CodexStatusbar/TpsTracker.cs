@@ -655,9 +655,87 @@ internal sealed class RolloutStreamState
     public RateWindow? FiveHourLimit { get; set; }
     public RateWindow? WeeklyLimit { get; set; }
 
-    public long ContextUsedTokens { get; set; }
+    public long ContextUsedTokens { get; private set; }
+    public long ContextWindowTokens { get; private set; }
+    public double PeakContextPercent { get; private set; }
+    public int CompactionCount { get; private set; }
 
-    public long ContextWindowTokens { get; set; }
+    public void ResetContext()
+    {
+        ContextUsedTokens = ContextWindowTokens = 0;
+        PeakContextPercent = 0;
+        CompactionCount = 0;
+    }
+
+    private void ObserveCompaction()
+    {
+        CompactionCount++;
+        // The previous window is gone. Wait for a new reading instead of displaying it as current.
+        ContextUsedTokens = 0;
+    }
+
+    private void ObserveContext(JsonElement info)
+    {
+        var window = TryGetLong(info, "model_context_window");
+        if (window > 0 && window != ContextWindowTokens)
+        {
+            ContextWindowTokens = window.Value;
+            ContextUsedTokens = 0;
+        }
+
+        if (info.TryGetProperty("last_token_usage", out var last) && last.ValueKind == JsonValueKind.Object)
+        {
+            // Codex reports the active conversation here, including retained history. A post-compact
+            // estimate may have total_tokens > 0 even when input_tokens and output_tokens are zero.
+            var size = ReadContextSize(last);
+            if (size > 0)
+            {
+                SetContextSize(size);
+            }
+        }
+    }
+
+    private void SetContextSize(long tokens)
+    {
+        ContextUsedTokens = tokens;
+        if (ContextWindowTokens > 0)
+        {
+            PeakContextPercent = Math.Max(PeakContextPercent, Math.Min(100, tokens * 100d / ContextWindowTokens));
+        }
+    }
+
+    // Before the normal tail window, recover only context history. Never replay old TPS or totals.
+    public void ObserveContextHistory(ReadOnlyMemory<byte> line)
+    {
+        if (line.Span.IndexOf("\"token_count\""u8) < 0 && line.Span.IndexOf("\"compacted\""u8) < 0)
+        {
+            return;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object)
+                return;
+
+            switch (GetString(root, "type"))
+            {
+                case "compacted":
+                    ObserveCompaction();
+                    break;
+                case "event_msg" when GetString(payload, "type") == "token_count"
+                    && payload.TryGetProperty("info", out var info) && info.ValueKind == JsonValueKind.Object:
+                    ObserveContext(info);
+                    break;
+            }
+        }
+        catch (JsonException)
+        {
+            // Skip an incomplete or malformed historical record.
+        }
+    }
 
     public bool HasCumulativeUsage { get; set; }
 
@@ -732,7 +810,10 @@ internal sealed class RolloutStreamState
                 case "turn_context":
                 case "response_item":
                 case "world_state":
+                    break;
                 case "compacted":
+                    if (root.TryGetProperty("payload", out var compacted) && compacted.ValueKind == JsonValueKind.Object)
+                        ObserveCompaction();
                     break;
                 default:
                     Warnings.Add("record:" + recordType);
@@ -857,15 +938,9 @@ internal sealed class RolloutStreamState
             ApplyCumulativeUsage(total, "token_count");
         }
 
-        if (TryGetLong(info, "model_context_window") is long window && window > 0)
-        {
-            ContextWindowTokens = window;
-        }
-
+        ObserveContext(info);
         if (info.TryGetProperty("last_token_usage", out var last) && last.ValueKind == JsonValueKind.Object)
         {
-            ContextUsedTokens = ReadRequestSize(last);
-
             var lastOutput = GetLong(last, "output_tokens");
             if (lastOutput > 0)
             {
@@ -924,8 +999,7 @@ internal sealed class RolloutStreamState
 
         if (payload.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
         {
-            // "Context used" is the size of the current request, never the conversation total.
-            ContextUsedTokens = ReadRequestSize(usage);
+            // Response-level usage is for throughput. Only token_count describes the active window.
             Tps.ObserveResponseOutput(ResponseSampleKey(usage), GetLong(usage, "output_tokens"));
         }
 
@@ -1026,11 +1100,8 @@ internal sealed class RolloutStreamState
         HasCumulativeUsage = true;
     }
 
-    /// <summary>
-    /// Size of the request that produced a response: <c>total_tokens</c>, falling back to the input
-    /// side when a carrier omits the total. This is "context used", not the conversation total.
-    /// </summary>
-    private static long ReadRequestSize(JsonElement usage)
+    // Cached input and reasoning output are already included in their respective totals.
+    private static long ReadContextSize(JsonElement usage)
     {
         var total = GetLong(usage, "total_tokens");
         if (total > 0)
@@ -1039,7 +1110,9 @@ internal sealed class RolloutStreamState
         }
 
         var input = GetLong(usage, "input_tokens");
-        return input > 0 ? input : GetLong(usage, "output_tokens");
+        var output = GetLong(usage, "output_tokens");
+        return input > 0 && input <= long.MaxValue - Math.Max(0, output)
+            ? input + Math.Max(0, output) : 0;
     }
 
     /// <summary>

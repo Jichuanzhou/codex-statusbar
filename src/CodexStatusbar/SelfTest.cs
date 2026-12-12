@@ -62,6 +62,9 @@ internal static class SelfTest
         Section("active conversation: ignore background reviews and child rollouts");
         RunSessionSelection();
 
+        Section("conversation context: active window, history and compaction");
+        RunConversationContext();
+
         Section("deduplication: the same usage must never be counted twice");
         RunDeduplication(stdout);
 
@@ -93,6 +96,63 @@ internal static class SelfTest
         stdout.WriteLine($"checks: {_checks}   failures: {_failures}");
         stdout.WriteLine($"RESULT: {(_failures == 0 ? "PASS" : "FAIL")}");
         return _failures == 0 ? 0 : 1;
+    }
+
+    private static void RunConversationContext()
+    {
+        const string full = """{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":100000,"last_token_usage":{"total_tokens":95000},"total_token_usage":{"input_tokens":9900000,"output_tokens":100000,"total_tokens":10000000}}}}""";
+        const string compact = """{"type":"compacted","payload":{"window_number":1}}""";
+        const string fresh = """{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":100000,"last_token_usage":{"input_tokens":0,"output_tokens":0,"total_tokens":12000},"total_token_usage":{"input_tokens":9900000,"output_tokens":100000,"total_tokens":10000000}}}}""";
+        const string response = """{"type":"token_usage_record","payload":{"usage":{"total_tokens":7}}}""";
+        var state = new RolloutStreamState();
+        state.ObserveLine(full);
+        state.ObserveLine(response);
+        Check("small response cannot replace the active window", state.ContextUsedTokens, 95000);
+        state.ObserveLine(compact);
+        state.ObserveLine(response);
+        Check("stale usage cleared on compaction", state.ContextUsedTokens, 0);
+        state.ObserveLine(fresh);
+        Check("retained context estimate", state.ContextUsedTokens, 12000);
+        Check("peak survives compaction", state.PeakContextPercent, 95, 0.001);
+        Check("cumulative total stays separate", state.TotalTokens, 10_000_000);
+        state.ObserveLine("""{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":200000,"last_token_usage":{"input_tokens":100000,"cached_input_tokens":20000,"output_tokens":5000}}}}""");
+        Check("missing total counts input plus output once", state.ContextUsedTokens, 105000);
+        Check("each historical sample uses its own window", state.PeakContextPercent, 95, 0.001);
+
+        var file = Path.GetTempFileName();
+        try
+        {
+            var padding = new string('a', 4096);
+            using (var writer = new StreamWriter(file))
+            {
+                writer.WriteLine(full);
+                writer.WriteLine(compact);
+                for (var i = 0; i < 1030; i++)
+                    writer.WriteLine($$$"""{"type":"response_item","payload":{"type":"compacted","text":"{{{padding}}}"}}""");
+                writer.WriteLine(fresh);
+            }
+            var reader = new RolloutReader(file);
+            reader.Initialize();
+            Check("recover compactions outside tail, ignore nested lookalikes", reader.State.CompactionCount, 1);
+            Check("recover peak outside tail", reader.State.PeakContextPercent, 95, 0.001);
+            Check("active size from tail", reader.State.ContextUsedTokens, 12000);
+            File.AppendAllText(file, compact[..^1]);
+            reader.TryUpdate();
+            Check("incomplete record deferred", reader.State.CompactionCount, 1);
+            File.AppendAllText(file, compact[^1..] + "\n" + fresh + "\n");
+            reader.TryUpdate();
+            Check("completed record counted once", reader.State.CompactionCount, 2);
+            reader.Initialize();
+            Check("reopening preserves exact compaction count", reader.State.CompactionCount, 2);
+            File.WriteAllText(file, fresh + "\n");
+            reader.Initialize();
+            Check("replacement resets count", reader.State.CompactionCount, 0);
+            Check("replacement resets peak", reader.State.PeakContextPercent, 12, 0.001);
+        }
+        finally
+        {
+            File.Delete(file);
+        }
     }
 
     private static void RunSessionSelection()
@@ -420,6 +480,12 @@ internal static class SelfTest
         Check("full strip uses quota remaining and context used", variants[0].Text,
             "5h 68% · 周 76% · 4.4M tok · 缓存 98.2% · ◔ 30%");
         Check("narrow strip keeps context", variants[^1].Text, "4.4M · ◔ 30%");
+        var compressed = snapshot with { CompactionCount = 1, PeakContextPercent = 95, RolloutOffset = 1200 };
+        var model = OverlayPresentationBuilder.Create(compressed, DisplayField.Total, DisplayField.Tps,
+            DisplayField.Context | DisplayField.ContextPercent);
+        Check("compaction remains visible after usage falls", model.CapsuleText.EndsWith("30% · 压缩 1次"), true);
+        Check("remaining tokens use the current window", compressed.RemainingContextTokens, 140000);
+        Check("detail includes prior peak", model.ExpandedRows.Any(row => row.Value == "95.0%"), true);
         Check("unknown quotas, cache and context show placeholders",
             OverlayPresentationBuilder.BuildCapsuleVariants(null)[0].Text,
             "5h -- · 周 -- · -- tok · 缓存 -- · ◔ --");

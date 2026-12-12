@@ -30,11 +30,18 @@ The build runs the self-tests and produces `dist\CodexStatusbar.exe`. The execut
 | `周 76%` | Weekly quota remaining | The same calculation for the 10,080-minute window |
 | `4.4M tok` | Cumulative conversation tokens | Input plus output. Input already includes cached tokens |
 | `缓存 98.2%` | Conversation cache hit rate | Cumulative `cached_input_tokens ÷ input_tokens × 100%` |
-| Purple ring · `30%` | Context used by the latest request | Latest request tokens divided by `model_context_window`, clamped to 0–100% |
+| Ring · `30%` | Active context used by this conversation | Active context tokens reported by Codex divided by `model_context_window`, shown as a percentage |
+| `压缩 1次` | One recorded context compaction | Counts top-level `compacted` records in this conversation. Shown after compaction when space permits |
 
-The first two percentages show **remaining** capacity. The ring shows **used** capacity. A single answer can involve several model requests, so the ring can rise or fall as their sizes change. A conversation can accumulate millions of tokens while its latest request uses only 30% of the window.
+The first two percentages show **remaining** capacity. The ring shows **used** capacity. Active context includes retained messages, instructions and tool results. Repeated requests can process the same history many times, so a conversation can accumulate millions of tokens while occupying 30% of the current window.
 
-The reader takes the latest cumulative snapshot from `token_count` or `token_usage_record` in the session JSONL. Duplicate reports do not add to the total. For context, it reads `total_tokens` from `last_token_usage` or `usage`, falling back to input tokens and then output tokens. After a quota reset, the corresponding field shows `--` until a fresh sample arrives. Missing readings also show `--`.
+## When to consider a new conversation
+
+The ring turns orange at **80%**. Consider summarizing the goal, key decisions and remaining work. At **90%** it turns red. If the next step involves a lot of new material, you can carry that summary into a new conversation. These are visual reminders. Codex may compact at a different point.
+
+Usage can fall sharply after compaction. Open **详情面板** in the tray to see remaining tokens, peak usage across the conversation and recorded compactions. The peak uses the window size at each sample. A compaction count cannot tell you which details the model remembers.
+
+The reader uses `token_count.info.last_token_usage.total_tokens` for active context, falling back to input plus output when the total is absent. It shows `--` while awaiting a fresh snapshot after compaction. It scans earlier context records on load and follows appends thereafter. Cumulative usage comes from the latest totals in `token_count` or `token_usage_record`. Duplicate reports do not increase the total. After a quota reset, the quota field shows `--` until a fresh sample arrives.
 
 ## Following conversations and positioning
 

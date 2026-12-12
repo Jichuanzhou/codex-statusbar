@@ -51,13 +51,17 @@ internal static class OverlayPresentationBuilder
         var cache = new StripMetric("缓存", Percent(
             snapshot?.BaselineSource == "state-db" && snapshot.OutputTokens == 0
                 ? null : snapshot?.CacheHitPercent, "0.0"));
-        var context = new StripMetric("", Percent(snapshot is { ContextWindowTokens: > 0, ContextUsedTokens: > 0 }
+        var context = new StripMetric("", Percent(snapshot?.HasContext == true
             ? snapshot.ContextPercent : null), IsContext: true);
+        StripVariant WithHistory(params StripMetric[] metrics) =>
+            snapshot is { CompactionCount: > 0 }
+                ? new([.. metrics, new StripMetric("压缩", $"{snapshot.CompactionCount}次")])
+                : new(metrics);
         return
         [
-            new(fiveHour, week, new("", tokenText + " tok"), cache, context),
-            new(fiveHour, week, total, context),
-            new(total, cache, context),
+            WithHistory(fiveHour, week, new("", tokenText + " tok"), cache, context),
+            WithHistory(fiveHour, week, total, context),
+            WithHistory(total, cache, context),
             new(total, context)
         ];
     }
@@ -87,17 +91,27 @@ internal static class OverlayPresentationBuilder
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ValidateHighlightedFields(primaryField, secondaryField);
-        var contextPercent = Math.Clamp(snapshot.ContextPercent, 0, 100);
+        var contextPercent = snapshot.ContextPercent;
+        var rows = CreateExpandedRows(visibleFields, primaryField, secondaryField,
+            field => CreateMetric(snapshot, field, contextPercent)).ToList();
+        if ((visibleFields & (DisplayField.Context | DisplayField.ContextPercent)) != 0)
+        {
+            rows.Add(new(DisplayField.Context, "剩余", "窗口剩余",
+                snapshot.HasContext ? FormatTokenCount(snapshot.RemainingContextTokens) + " tok" : "--",
+                snapshot.HasContext));
+            rows.Add(new(DisplayField.ContextPercent, "峰值", "对话历史峰值",
+                snapshot.PeakContextPercent > 0 ? Percent(snapshot.PeakContextPercent, "0.0") : "--",
+                snapshot.PeakContextPercent > 0));
+            rows.Add(new(DisplayField.Context, "压缩", "上下文压缩",
+                snapshot.RolloutOffset > 0 ? $"{snapshot.CompactionCount} 次" : "--", snapshot.RolloutOffset > 0));
+        }
+
         return new OverlayPresentation(
             CreateMetric(snapshot, primaryField, contextPercent),
             CreateMetric(snapshot, secondaryField, contextPercent),
-            CreateExpandedRows(
-                visibleFields,
-                primaryField,
-                secondaryField,
-                field => CreateMetric(snapshot, field, contextPercent)),
+            rows,
             contextPercent,
-            (visibleFields & DisplayField.ContextPercent) != 0 && snapshot.ContextWindowTokens > 0,
+            (visibleFields & DisplayField.ContextPercent) != 0 && snapshot.HasContext,
             null,
             BuildCapsuleVariants(snapshot));
     }
@@ -191,8 +205,9 @@ internal static class OverlayPresentationBuilder
             DisplayField.CacheHit => FormatTokenCount(snapshot.CachedInputTokens),
             DisplayField.CacheHitRate => Percent(snapshot.CacheHitPercent, "0.0"),
             DisplayField.CacheMiss => FormatTokenCount(snapshot.UncachedInputTokens),
-            DisplayField.Context => $"{FormatTokenCount(snapshot.ContextUsedTokens)} / {FormatTokenCount(snapshot.ContextWindowTokens)}",
-            DisplayField.ContextPercent => snapshot.ContextWindowTokens > 0 ? Percent(contextPercent) : "--",
+            DisplayField.Context => snapshot.HasContext
+                ? $"{FormatTokenCount(snapshot.ContextUsedTokens)} / {FormatTokenCount(snapshot.ContextWindowTokens)}" : "--",
+            DisplayField.ContextPercent => snapshot.HasContext ? Percent(contextPercent) : "--",
             DisplayField.Reasoning => FormatTokenCount(snapshot.ReasoningOutputTokens),
             DisplayField.Thread => ShortThreadId(snapshot.ThreadId),
             DisplayField.Tps => FormatTpsValue(snapshot),

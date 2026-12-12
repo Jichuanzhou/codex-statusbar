@@ -1442,7 +1442,14 @@ internal sealed class TokenStripForm : Form
                 var circle = new RectangleF(x + stroke / 2, center - (diameter - stroke) / 2,
                     diameter - stroke, diameter - stroke);
                 using var track = new Pen(dark ? Color.FromArgb(115, 113, 115) : Color.FromArgb(211, 208, 205), stroke);
-                using var arc = new Pen(dark ? Color.FromArgb(179, 142, 255) : Color.FromArgb(120, 57, 238), stroke);
+                // Visual reminders only. The actual compaction policy belongs to Codex.
+                var arcColor = _presentation.ContextPercent switch
+                {
+                    >= 90 => dark ? Color.FromArgb(255, 128, 119) : Color.FromArgb(196, 45, 43),
+                    >= 80 => dark ? Color.FromArgb(255, 191, 94) : Color.FromArgb(194, 107, 6),
+                    _ => dark ? Color.FromArgb(179, 142, 255) : Color.FromArgb(120, 57, 238)
+                };
+                using var arc = new Pen(arcColor, stroke);
                 graphics.DrawEllipse(track, circle);
                 if (_presentation.ContextPercent > 0)
                     graphics.DrawArc(arc, circle, -90f, (float)(_presentation.ContextPercent * 3.6));

@@ -69,6 +69,14 @@ internal static class RenderProbe
 
         cases.Add(RenderWaitingCase(outputDirectory, 144));
         cases.Add(RenderNeutralTextCase(outputDirectory));
+        foreach (var percent in new[] { 30, 80, 90 })
+        {
+            cases.Add(RenderCase(outputDirectory, $"context-history-{percent}", OverlayThemeKind.Light,
+                96, new IntRect(0, 0, 1920, 1080),
+                snapshot with { ContextUsedTokens = percent * 2000, CompactionCount = 1, PeakContextPercent = 95 },
+                transparent: true, editMode: false));
+        }
+
         var halo = MeasureKeyColourHalo(outputDirectory, 144);
         var layeredHalo = MeasureLayeredAlpha(cases);
 

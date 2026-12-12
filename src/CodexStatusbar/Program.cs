@@ -277,12 +277,18 @@ internal sealed record TokenSnapshot(
     string Carrier = "none",
     int DedupIgnored = 0,
     double? FiveHourRemaining = null,
-    double? WeeklyRemaining = null)
+    double? WeeklyRemaining = null,
+    int CompactionCount = 0,
+    double PeakContextPercent = 0)
 {
     public double? CacheHitPercent => MetricFormat.CacheHitPercent(InputTokens, CachedInputTokens);
 
     /// <summary>Cache-hit rate as a plain number for the layout code (0 when undefined).</summary>
     public double CacheHitPercentValue => CacheHitPercent ?? 0d;
+
+    public bool HasContext => ContextUsedTokens > 0 && ContextWindowTokens > 0;
+
+    public long RemainingContextTokens => Math.Max(0, ContextWindowTokens - ContextUsedTokens);
 
     public double ContextPercent => ContextWindowTokens <= 0
         ? 0
@@ -718,7 +724,7 @@ internal sealed class CodexIpcActiveThreadMonitor : IDisposable
 /// Resolves the active conversation to a rollout file and keeps an incrementally parsed view of it.
 ///
 /// The active thread comes from the IPC <c>conversationId</c>. Restart recovery reads only the last
-/// 4 MB of that thread's rollout and then tracks appends from that byte offset. If the IPC is down,
+/// 4 MB for current usage and scans older records for context history. If the IPC is down,
 /// the most recently viewed non-archived desktop conversation from state_5.sqlite is used instead — never an
 /// aggregate across all of ~/.codex.
 /// </summary>
@@ -1199,6 +1205,8 @@ internal sealed class TokenLogMonitor : IDisposable
             weeklyRemaining?.ToString(CultureInfo.InvariantCulture),
             state?.ContextUsedTokens.ToString(CultureInfo.InvariantCulture),
             state?.ContextWindowTokens.ToString(CultureInfo.InvariantCulture),
+            state?.CompactionCount.ToString(CultureInfo.InvariantCulture),
+            state?.PeakContextPercent.ToString(CultureInfo.InvariantCulture),
             dedupIgnored.ToString(CultureInfo.InvariantCulture));
 
         if (signature == _cachedSignature && _lastSnapshot is not null)
@@ -1241,7 +1249,9 @@ internal sealed class TokenLogMonitor : IDisposable
             state?.Carrier ?? "none",
             dedupIgnored,
             fiveHourRemaining,
-            weeklyRemaining);
+            weeklyRemaining,
+            state?.CompactionCount ?? 0,
+            state?.PeakContextPercent ?? 0);
         return _lastSnapshot;
     }
 

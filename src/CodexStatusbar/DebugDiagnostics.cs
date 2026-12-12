@@ -535,6 +535,12 @@ internal sealed class DebugDiagnostics
             "Total:",
             (snapshot.InputTokens + snapshot.OutputTokens).ToString(CultureInfo.InvariantCulture));
         Append(builder, "Cache hit:", MetricFormat.FormatCachePercent(snapshot.InputTokens, snapshot.CachedInputTokens));
+        Append(builder, "Context:", snapshot.HasContext
+            ? FormattableString.Invariant($"{snapshot.ContextUsedTokens}/{snapshot.ContextWindowTokens} ({snapshot.ContextPercent:0.0}%), remaining {snapshot.RemainingContextTokens}")
+            : "--");
+        Append(builder, "Context peak:", snapshot.PeakContextPercent > 0
+            ? FormattableString.Invariant($"{snapshot.PeakContextPercent:0.0}%") : "--");
+        Append(builder, "Compactions:", snapshot.CompactionCount.ToString(CultureInfo.InvariantCulture));
         Append(
             builder,
             "Merged model elapsed ms:",
